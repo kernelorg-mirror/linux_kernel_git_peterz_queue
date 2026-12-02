@@ -591,6 +591,9 @@ int task_llc(const struct task_struct *p)
 	return per_cpu(sd_llc_id, task_cpu(p));
 }
 
+DEFINE_GUARD(inv_raw_spinlock, raw_spinlock_t *,
+	     raw_spin_unlock(_T), raw_spin_lock(_T));
+
 /*
  * Serialization rules:
  *
@@ -2268,6 +2271,62 @@ void activate_task(struct rq *rq, struct task_struct *p, int flags)
 	ASSERT_EXCLUSIVE_WRITER(p->on_rq);
 }
 
+#ifdef CONFIG_SCHED_PROXY_EXEC
+static inline
+void __proxy_remove_from_sleeping_owner(struct task_struct *owner, struct task_struct *p)
+{
+	lockdep_assert_held(&owner->blocked_lock);
+
+	BUG_ON(p->sleeping_owner != owner);
+
+	list_del_init(&p->blocked_node);
+	WRITE_ONCE(p->sleeping_owner, NULL);
+	put_task_struct(owner); // matches get in proxy_enqueue_on_owner()
+	put_task_struct(p);	// matches get in proxy_enqueue_on_owner()
+}
+
+static inline struct task_struct *proxy_sleeping_owner(struct task_struct *p)
+{
+	return data_race(READ_ONCE(p->sleeping_owner));
+}
+
+static inline
+void proxy_remove_from_sleeping_owner(struct task_struct *owner, struct task_struct *p)
+{
+	for (;;) {
+		if (!owner)
+			return;
+
+		/*
+		 * __proxy_remove_from_sleeping_owner() does a put on owner to
+		 * match the get done in proxy_enqueue_on_owner(). If that put
+		 * is the last one and it frees owner, we'd be freeing a lock
+		 * we held. So get/put owner around its usage here to ensure
+		 * that doesn't happen.
+		 */
+		scoped_guard(get_task, owner) {
+			guard(raw_spinlock)(&owner->blocked_lock);
+
+			struct task_struct *tmp = proxy_sleeping_owner(p);
+			if (owner == tmp) {
+				__proxy_remove_from_sleeping_owner(owner, p);
+				return;
+			}
+			owner = tmp;
+		}
+	}
+}
+#else
+static __always_inline struct task_struct *proxy_sleeping_owner(struct task_struct *p)
+{
+	return NULL;
+}
+static __always_inline
+void proxy_remove_from_sleeping_owner(struct task_struct *owner, struct task_struct *p)
+{
+}
+#endif
+
 void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	WARN_ON_ONCE(flags & DEQUEUE_SLEEP);
@@ -2284,9 +2343,9 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 }
 
 static bool dequeue_block_task(struct rq *rq, struct task_struct *p,
-			       unsigned long task_state)
+			       unsigned long task_state, int flags)
 {
-	int flags = DEQUEUE_NOCLOCK;
+	flags |= DEQUEUE_NOCLOCK;
 
 	p->sched_contributes_to_load =
 		(task_state & TASK_UNINTERRUPTIBLE) &&
@@ -2311,9 +2370,9 @@ static bool dequeue_block_task(struct rq *rq, struct task_struct *p,
 	return dequeue_task(rq, p, DEQUEUE_SLEEP | flags);
 }
 
-static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_state)
+static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_state, int flags)
 {
-	if (dequeue_block_task(rq, p, task_state))
+	if (dequeue_block_task(rq, p, task_state, flags))
 		__block_task(rq, p);
 }
 
@@ -3818,6 +3877,16 @@ static inline void unblock_task(struct task_struct *p)
  */
 static inline void ttwu_do_wakeup(struct task_struct *p)
 {
+#ifdef CONFIG_SCHED_PROXY_EXEC
+	/*
+	 * proxy_enqueue_on_owner() is only called when !owner->on_rq and then
+	 * clears p->on_rq. At this point p->on_rq = 1, so either we don't yet
+	 * have/are sleeping or its already been drained.
+	 */
+	lockdep_assert(list_empty(&p->blocked_head));
+	lockdep_assert(!p->sleeping_owner);
+#endif
+
 	unblock_task(p);
 	WRITE_ONCE(p->__state, TASK_RUNNING);
 	trace_sched_wakeup(p);
@@ -3854,6 +3923,112 @@ static inline void proxy_reset_donor(struct rq *rq)
 	zap_balance_callbacks(rq);
 	resched_curr(rq);
 }
+
+static inline void proxy_set_task_cpu(struct task_struct *p, int cpu);
+
+static void activate_blocked_waiter(struct rq *rq, struct task_struct *p, int en_flags)
+{
+	/*
+	 * Held:
+	 *
+	 *   rq->lock
+	 *     owner->blocked_lock
+	 *
+	 * At this point we have:
+	 *
+	 *  p->sleeping_owner = owner
+	 *  p->on_rq = 0
+	 *
+	 * therefore ttwu() will hit proxy_remove_from_sleeping_owner() and
+	 * serialize on @owner->blocked_lock. If ttwu() preceded us, we'd have
+	 * been removed from the blocked_head and we'd not have gotten here.
+	 *
+	 * The post condition is:
+	 *
+	 *  p->sleeping_owner = NULL
+	 *  p->on_rq = 1
+	 *
+	 * therefore proxy_remove_from_sleeping_owner() will observe
+	 * !p->sleeping_owner once it acquires ->blocked_lock and no-op, it
+	 * will then continue and take ttwu_runnable().
+	 */
+	lockdep_assert_rq_held(rq);
+
+	if (task_cpu(p) != rq->cpu) {
+		en_flags |= ENQUEUE_MIGRATED;
+		psi_ttwu_dequeue(p);
+		proxy_set_task_cpu(p, rq->cpu);
+	}
+
+	/*
+	 * proxy_enqueue_on_owner() called block_task() which
+	 * increments nr_uninterruptible, so we need to reverse
+	 * that when we activate the blocked waiter
+	 */
+	if (p->sched_contributes_to_load)
+		rq->nr_uninterruptible--;
+
+	activate_task(rq, p, en_flags);
+	wakeup_preempt(rq, p, 0);
+}
+
+static void activate_blocked_waiters(struct rq *rq, struct task_struct *owner, int wake_flags)
+{
+	int en_flags = ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK;
+	struct task_struct *p;
+	LIST_HEAD(stack);
+
+	if (!sched_proxy_exec())
+		return;
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_held(&owner->blocked_lock);
+
+	if (list_empty(&owner->blocked_head))
+		return;
+
+	list_splice_tail_init(&owner->blocked_head, &stack);
+
+	/*
+	 * Now that owner is on_rq and we've 'stolen' all the waiters, drop
+	 * owner->blocked_lock to recursively wake the whole block graph.
+	 *
+	 * Notably we hold rq->lock over this entire ordeal such that there is
+	 * no concurrent scheduling to see half states and push tasks back on
+	 * the sleep list.
+	 *
+	 * Furthermore, since the primary @owner; the root of the block tree;
+	 * is now @owner->on_rq, no further sleepers will be enqueued. As
+	 * such, it is safe to drop @owner->blocked_lock.
+	 */
+	guard(inv_raw_spinlock)(&owner->blocked_lock);
+
+	owner = NULL;
+	while ((p = list_first_entry_or_null(&stack, struct task_struct, blocked_node))) {
+
+		if (owner != p->sleeping_owner) {
+			if (owner)
+				raw_spin_unlock(&owner->blocked_lock);
+			owner = p->sleeping_owner;
+			raw_spin_lock(&owner->blocked_lock);
+		}
+
+		list_splice_tail_init(&p->blocked_head, &stack);
+		activate_blocked_waiter(rq, p, en_flags);
+		/*
+		 * Now that p->on_rq, clear sleeping_owner and take us off the stack.
+		 *
+		 * See the ordering comment in ttwu() near
+		 * proxy_sleeping_owner().
+		 */
+		smp_wmb();
+		__proxy_remove_from_sleeping_owner(owner, p);
+	}
+	if (owner)
+		raw_spin_unlock(&owner->blocked_lock);
+}
+
+static inline struct task_struct *proxy_resched_idle(struct rq *rq);
 
 /*
  * Checks to see if task p has been proxy-migrated to another rq
@@ -3903,8 +4078,7 @@ static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 		if (task_current(rq, p))
 			return false;
 	}
-
-	dequeued = dequeue_block_task(rq, p, TASK_WAKING);
+	dequeued = dequeue_block_task(rq, p, TASK_WAKING, 0);
 
 	/*
 	 * Dequeue @p from its scheduling class before resetting rq->donor.
@@ -3921,10 +4095,42 @@ static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 		__block_task(rq, p);
 	return true;
 }
+
+static inline void ttwu_activate_task(struct rq *rq, struct task_struct *p,
+				      int en_flags, int wake_flags)
+{
+	/*
+	 * Serialize against find_proxy_task(); such that either it will see
+	 * its @owner (== our @p) as p->on_rq per the activate_task(), or we see
+	 * its enqueue for activate_blocked_waiters().
+	 *
+	 * Notably, since our @p (their @owner) is currently !p->on_rq, it
+	 * doesn't have a stable rq association, so holding rq->lock (as we
+	 * do) isn't in fact sufficient, find_proxy_task() could run on
+	 * another CPU, and had it found our @p as p->on_rq would have hit the
+	 * migration case.
+	 */
+	scoped_guard (raw_spinlock, &p->blocked_lock) {
+		activate_task(rq, p, en_flags);
+		wakeup_preempt(rq, p, wake_flags);
+		/*
+		 * Now that @p is activated, drain the blocked_waiters
+		 * and activate them all on this rq as well.
+		 */
+		activate_blocked_waiters(rq, p, wake_flags);
+	}
+}
 #else /* !CONFIG_SCHED_PROXY_EXEC */
 static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 {
 	return false;
+}
+
+static inline void ttwu_activate_task(struct rq *rq, struct task_struct *p,
+				      int en_flags, int wake_flags)
+{
+	activate_task(rq, p, en_flags);
+	wakeup_preempt(rq, p, wake_flags);
 }
 #endif /* CONFIG_SCHED_PROXY_EXEC */
 
@@ -3944,9 +4150,7 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 	if (wake_flags & WF_MIGRATED)
 		en_flags |= ENQUEUE_MIGRATED;
 
-	activate_task(rq, p, en_flags);
-	wakeup_preempt(rq, p, wake_flags);
-
+	ttwu_activate_task(rq, p, en_flags, wake_flags);
 	ttwu_do_wakeup(p);
 
 	if (p->sched_class->task_woken) {
@@ -4414,10 +4618,42 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
 		smp_mb__after_spinlock();
 
+		struct task_struct *owner;
+
 		if (!ttwu_state_match(p, state, &success))
 			break;
 
 		trace_sched_waking(p);
+
+		/*
+		 * XXX not ideal, but this here allows
+		 * activate_blocked_waiter() to work without p->pi_lock, which
+		 * it must because it is under rq->lock.
+		 *
+		 *
+		 * proxy_enqueue_on_owner(q, p)		ttwu()
+		 *   STORE     p->sleeping_owner = q	  LOAD p->on_rq
+		 *   STORE-REL p->on_rq = 0               RMB
+		 *                                        LOAD p->sleeping_owner
+		 *
+		 *   ttwu() must either see sleeping_owner or see on_rq.
+		 *
+		 *
+		 * activate_blocked_waiter(p)		ttwu()
+		 *   STORE     p->cpu = C		  LOAD p->sleeping_owner
+		 *   WMB                                  RMB
+		 *   STORE     p->on_rq = 1		  LOAD p->on_rq
+		 *   WMB                                  RMB
+		 *   STORE     p->sleeping_owner = NULL   LOAD p->cpu
+		 *
+		 *   ttwu() must either see sleeping_owner and hit
+		 *   sleeping_owner->blocked_lock, or see p->on_rq and hit
+		 *   rq->lock.
+		 */
+		smp_rmb();
+		if ((owner = proxy_sleeping_owner(p))) {
+sleeping:		proxy_remove_from_sleeping_owner(owner, p);
+		}
 
 		/*
 		 * Ensure we load p->on_rq _after_ p->state, otherwise it would
@@ -4469,6 +4705,9 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * care about it's own p->state. See the comment in __schedule().
 		 */
 		smp_acquire__after_ctrl_dep();
+
+		if ((owner = proxy_sleeping_owner(p)))
+			goto sleeping;
 
 		/*
 		 * We're doing the wakeup (@success == 1), they did a dequeue (p->on_rq
@@ -6921,7 +7160,7 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 	if (!should_block)
 		return false;
 
-	block_task(rq, p, task_state);
+	block_task(rq, p, task_state, 0);
 	return true;
 }
 
@@ -6968,7 +7207,7 @@ static void proxy_deactivate(struct rq *rq, struct task_struct *donor)
 	 * need to be changed from next *before* we deactivate.
 	 */
 	proxy_resched_idle(rq);
-	block_task(rq, donor, state);
+	block_task(rq, donor, state, 0);
 }
 
 /*
@@ -6994,7 +7233,7 @@ void sched_proxy_block_task(struct rq *rq, struct task_struct *p)
 		proxy_reset_donor(rq);
 
 	if (!p->se.sched_delayed)
-		block_task(rq, p, state);
+		block_task(rq, p, state, 0);
 
 	WARN_ON_ONCE(task_on_rq_queued(p) && !p->se.sched_delayed);
 }
@@ -7090,6 +7329,35 @@ static void proxy_migrate_task(struct rq *rq, struct rq_flags *rf,
 	proxy_reacquire_rq_lock(rq, rf);
 }
 
+static void proxy_enqueue_on_owner(struct rq *rq, struct task_struct *owner,
+				   struct task_struct *p)
+{
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_held(&owner->blocked_lock);
+	/*
+	 * activate_blocked_waiter() will pick them up and place them on
+	 * whatever rq @owner will run next.
+	 */
+	WARN_ON(p == owner);
+	WARN_ON(!p->on_rq);
+	WARN_ON(p->sleeping_owner);
+	get_task_struct(owner);
+	get_task_struct(p);
+	WRITE_ONCE(p->sleeping_owner, owner);
+	/*
+	 * ttwu_do_activate() must not have a chance to activate p
+	 * elsewhere before it's fully extricated from its old rq.
+	 */
+	list_add(&p->blocked_node, &owner->blocked_head);
+	proxy_resched_idle(rq);
+	/*
+	 * Explicitly pass DEQUEUE_SPECIAL to avoid tasks being
+	 * set sched_delayed and being unintentionally left on
+	 * the rq when enqueued on a sleeping owner.
+	 */
+	block_task(rq, p, READ_ONCE(p->__state), DEQUEUE_SPECIAL);
+}
+
 /*
  * Find runnable lock owner to proxy for mutex blocked donor
  *
@@ -7168,11 +7436,42 @@ find_proxy_task(struct rq *rq, struct task_struct *donor, struct rq_flags *rf)
 		}
 
 		if (!READ_ONCE(owner->on_rq) || owner->se.sched_delayed) {
-			/* XXX Don't handle blocked owners/delayed dequeue yet */
+			/*
+			 * rq->curr must not be added to the blocked_head list
+			 * or else ttwu_do_activate could enqueue it elsewhere
+			 * before it switches out here. The approach to avoid
+			 * this is the same as in the migrate_task case.
+			 */
 			if (curr_in_chain)
 				goto resched_idle;
-			__clear_task_blocked_on(p, NULL);
-			goto deactivate;
+
+			WARN_ON(owner == p);
+
+			/*
+			 * If !@owner->on_rq, holding @rq->lock will not pin
+			 * the task, so we cannot drop @mutex->wait_lock until
+			 * we're sure its a blocked task on this rq.
+			 *
+			 * Conversely @p->on_rq is non-zero, otherwise the
+			 * for-loop would have terminated earlier, therefore
+			 * holding @rq->lock does pin @p.
+			 *
+			 * We use @owner->blocked_lock both to serialize
+			 * against ttwu_do_activate() and to protect
+			 * owner->blocked_list. Either we see its new
+			 * owner->on_rq or it will see our list_add().
+			 *
+			 * Before actually adding to the sleeping owner,
+			 * double check we didn't race with an owner wakeup
+			 * before grabbing the owner's blocked_lock.
+			 */
+			scoped_guard (inv_raw_spinlock, &p->blocked_lock) {
+				guard(raw_spinlock)(&owner->blocked_lock);
+				if (!READ_ONCE(owner->on_rq) || owner->se.sched_delayed)
+					proxy_enqueue_on_owner(rq, owner, p);
+			}
+
+			return NULL; /* retry task selection */
 		}
 
 		owner_cpu = task_cpu(owner);
