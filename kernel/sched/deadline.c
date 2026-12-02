@@ -2788,10 +2788,22 @@ select_task_rq_dl(struct task_struct *p, int cpu, int flags)
 
 static void migrate_task_rq_dl(struct task_struct *p, int new_cpu __maybe_unused)
 {
+	bool proxy_blocked = false;
 	struct rq_flags rf;
 	struct rq *rq;
 
-	if (READ_ONCE(p->__state) != TASK_WAKING)
+	/*
+	 * With proxy-exec we may have woken a sleeping lock owner, and are
+	 * activating the blocked waiters that were enqueued upon the owner.
+	 * These tasks' are still blocked, and not TASK_WAKING, but we still
+	 * need to handle the migration logic to keep the bw sane.
+	 * So make sure we don't bail out early if we are is_blocked and
+	 * !task_on_rq_migrating()
+	 */
+	if (sched_proxy_exec() && READ_ONCE(p->is_blocked) && !task_on_rq_migrating(p))
+		proxy_blocked = true;
+
+	if (READ_ONCE(p->__state) != TASK_WAKING && !proxy_blocked)
 		return;
 
 	rq = task_rq(p);
