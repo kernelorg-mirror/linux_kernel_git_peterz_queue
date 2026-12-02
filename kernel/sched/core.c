@@ -3867,6 +3867,14 @@ static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 	bool dequeued;
 
 	/*
+	 * If we're waking a blocked task and we are
+	 * currently proxying, force a resched in case
+	 * the woken task p is in the current donor chain
+	 */
+	if (rq->donor != rq->curr)
+		resched_curr(rq);
+
+	/*
 	 * Typically per __set_task_cpu(), task_cpu(p) == p->wake_cpu.
 	 *
 	 * However, proxy_set_task_cpu() is such that it preserves the
