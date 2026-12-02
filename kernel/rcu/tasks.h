@@ -982,7 +982,7 @@ static bool rcu_tasks_is_holdout(struct task_struct *t)
 	int cpu;
 
 	/* Has the task been seen voluntarily sleeping? */
-	if (!READ_ONCE(t->on_rq))
+	if (READ_ONCE(t->is_blocked))
 		return false;
 
 	/*
