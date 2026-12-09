@@ -2588,6 +2588,23 @@ static inline int task_current_donor(struct rq *rq, struct task_struct *p)
 	return rq->donor == p;
 }
 
+static inline bool task_in_donor_chain(struct rq *rq, struct task_struct *p)
+{
+	lockdep_assert_rq_held(rq);
+
+#ifdef CONFIG_SCHED_PROXY_EXEC
+	if (!sched_proxy_exec())
+		return false;
+
+	for (struct task_struct *d = rq->curr->blocked_donor;
+	     d; d = d->blocked_donor) {
+		if (d == p)
+			return true;
+	}
+#endif
+	return false;
+}
+
 static inline bool task_is_blocked(struct task_struct *p)
 {
 	if (!sched_proxy_exec())

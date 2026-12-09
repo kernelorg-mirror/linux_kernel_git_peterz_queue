@@ -3030,7 +3030,7 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 	 * current or previous affinity mask)
 	 */
 	if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask) ||
-	    (task_current_donor(rq, p) && !task_current(rq, p))) {
+	    task_in_donor_chain(rq, p)) {
 		struct task_struct *push_task = NULL;
 
 		if ((flags & SCA_MIGRATE_ENABLE) &&
@@ -3871,7 +3871,7 @@ static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 	 * currently proxying, force a resched in case
 	 * the woken task p is in the current donor chain
 	 */
-	if (rq->donor != rq->curr)
+	if (task_in_donor_chain(rq, p))
 		resched_curr(rq);
 
 	/*
@@ -3891,7 +3891,8 @@ static inline bool proxy_needs_return(struct rq *rq, struct task_struct *p)
 	 * in-place wake-up skips all of that. So their tasks take the full
 	 * wake-up path too.
 	 */
-	if (task_cpu(p) == p->wake_cpu && !rt_or_dl_task(p))
+	if (task_cpu(p) == p->wake_cpu && !rt_or_dl_task(p) &&
+	    cpumask_test_cpu(task_cpu(p), p->cpus_ptr))
 		return false;
 
 	scoped_guard(raw_spinlock, &p->blocked_lock) {
